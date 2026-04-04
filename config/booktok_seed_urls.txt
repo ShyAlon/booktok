@@ -1,0 +1,5 @@
+# Add one TikTok video URL per line.
+# The E2E script will use this file when online hashtag scraping fails.
+# Example format:
+# https://www.tiktok.com/@some_creator/video/1234567890123456789
+https://www.tiktok.com/@alli.your.book.bestie/video/7568662575437581623?q=booktok&t=1775131444423

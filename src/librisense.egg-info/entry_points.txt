@@ -1,0 +1,2 @@
+[console_scripts]
+librisense = librisense.cli:main
