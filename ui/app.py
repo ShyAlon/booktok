@@ -85,14 +85,12 @@ st.markdown(
         font-size: 0.81rem;
         line-height: 1.28rem;
       }
-      .lumina-log-line {
-        display: block;
-      }
+      .lumina-log-line { display: block; }
       .lumina-log-default { color: #d9e0ee; }
-      .lumina-log-info { color: #7cc8ff; }
-      .lumina-log-warn { color: #ffd166; }
-      .lumina-log-error { color: #ff6b6b; font-weight: 600; }
-      .lumina-log-debug { color: #a5b4fc; }
+      .lumina-log-info    { color: #7cc8ff; }
+      .lumina-log-warn    { color: #ffd166; }
+      .lumina-log-error   { color: #ff6b6b; font-weight: 600; }
+      .lumina-log-debug   { color: #a5b4fc; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -111,6 +109,27 @@ st.title("Lumina: BookTok Trend Analyzer")
 settings = Settings()
 init_db(settings.db_path)
 
+# ── Sidebar: E2E Runner Controls (always visible) ─────────────────────────────
+with st.sidebar:
+    st.markdown("### E2E Runner")
+    st.caption("Runs scripts/test_booktok_e2e.sh")
+    max_videos = st.number_input("Max Videos", min_value=1, max_value=1000, value=3, step=1,
+                                 key="sb_max_videos")
+    hashtag = st.text_input("Hashtag", value="booktok", key="sb_hashtag")
+    skip_existing = st.checkbox("Skip Existing In DB", value=True, key="sb_skip_existing")
+    strict_mode = st.checkbox("Strict Mode", value=True, key="sb_strict_mode")
+    custom_search_url = st.text_input("Optional Search URL", value="", key="sb_search_url")
+    run_e2e = st.button("Run E2E Script", use_container_width=True)
+    sb_status = st.empty()  # live iteration / elapsed placeholder
+
+    st.divider()
+    st.markdown("### Enrich Books")
+    st.caption("Re-enrich books missing Google Books data.")
+    run_enrich = st.button("Enrich Unenriched Books", use_container_width=True)
+    sb_enrich_status = st.empty()
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _line_class(line: str) -> str:
     upper = line.upper()
@@ -137,127 +156,57 @@ def _db_exists(db_path: str) -> bool:
     return Path(db_path).exists()
 
 
-@st.cache_data(ttl=15)
-def load_analysis_rows(
-    db_path: str,
-    search: str,
-    min_success: float,
-    min_views: int,
-    limit: int,
-    hide_irrelevant: bool,
-) -> pd.DataFrame:
-    if not _db_exists(db_path):
-        return pd.DataFrame()
-
-    search_term = f"%{search.strip()}%" if search.strip() else "%"
-    irrelevant_clause = "AND (irrelevant IS NULL OR irrelevant = FALSE)" if hide_irrelevant else ""
-    query = f"""
-    SELECT
-      run_id,
-      video_id,
-      source_url,
-      processed_at,
-      title,
-      author,
-      primary_genre,
-      sub_genre,
-      pov,
-      tense,
-      pacing,
-      emotional_roi,
-      audience_age,
-      views,
-      saves,
-      shares,
-      likes,
-      share_to_view_ratio,
-      success_score,
-      transcript_text,
-      spacy_entities_json,
-      llm_entities_json,
-      model_name,
-      model_hash,
-      COALESCE(irrelevant, FALSE) AS irrelevant,
-      COALESCE(irrelevant_reason, '') AS irrelevant_reason,
-      COALESCE(hashtags_json, '[]') AS hashtags_json
-    FROM books_analysis
-    WHERE success_score >= ?
-      AND views >= ?
-      AND (
-        video_id LIKE ?
-        OR title LIKE ?
-        OR author LIKE ?
-        OR primary_genre LIKE ?
-        OR sub_genre LIKE ?
-      )
-      {irrelevant_clause}
-    ORDER BY processed_at DESC
-    LIMIT ?
-    """
-    with duckdb.connect(db_path) as con:
-        rows = con.execute(
-            query,
-            [min_success, min_views, search_term, search_term, search_term, search_term, search_term, limit],
-        ).df()
-    return rows
+def _fmt_tags(tags_json: str) -> str:
+    tags = json.loads(tags_json or "[]")
+    return "  ".join((t if t.startswith("#") else f"#{t}") for t in tags)
 
 
-@st.cache_data(ttl=15)
-def load_analysis_detail(db_path: str, run_id: str, video_id: str) -> dict[str, str] | None:
-    if not _db_exists(db_path):
-        return None
-    with duckdb.connect(db_path) as con:
-        row = con.execute(
-            """
-            SELECT
-              source_url,
-              transcript_text,
-              spacy_entities_json,
-              llm_entities_json,
-              entities_json,
-              major_tropes_json,
-              micro_hooks_json,
-              books_json,
-              raw_digest_json,
-              raw_analysis_json,
-              COALESCE(thumbnail_text, '') AS thumbnail_text
-            FROM books_analysis
-            WHERE run_id = ? AND video_id = ?
-            ORDER BY processed_at DESC
-            LIMIT 1
-            """,
-            [run_id, video_id],
-        ).fetchone()
-    if row is None:
-        return None
-    return {
-        "source_url": row[0] or "",
-        "transcript_text": row[1] or "",
-        "spacy_entities_json": row[2] or "[]",
-        "llm_entities_json": row[3] or "[]",
-        "entities_json": row[4] or "[]",
-        "major_tropes_json": row[5] or "[]",
-        "micro_hooks_json": row[6] or "[]",
-        "books_json": row[7] or "[]",
-        "raw_digest_json": row[8] or "{}",
-        "raw_analysis_json": row[9] or "{}",
-        "thumbnail_text": row[10] or "",
-    }
+@st.dialog("Run Summary", width="large")
+def _show_run_summary(summary: dict, elapsed: float, return_code: int) -> None:
+    totals = summary.get("totals", {})
+    attempted = totals.get("attempted", 0)
+    success = totals.get("success", 0)
+    failure = totals.get("failure", 0)
+    skipped = attempted - success - failure
+
+    ok = return_code == 0
+    st.markdown("### " + ("Run completed successfully" if ok else "Run finished with failures"))
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Elapsed", f"{elapsed:.0f}s")
+    c2.metric("Attempted", attempted)
+    c3.metric("Success", success)
+    c4.metric("Failures", failure, delta=None if failure == 0 else f"-{failure}", delta_color="inverse")
+
+    st.divider()
+    col1, col2 = st.columns(2)
+    with col1:
+        st.caption(f"**Hashtag:** #{summary.get('hashtag', '—')}")
+        st.caption(f"**Model:** {summary.get('model', '—')}")
+        st.caption(f"**Strict mode:** {summary.get('strict_mode', '—')}")
+    with col2:
+        st.caption(f"**Started:** {summary.get('started_at_utc', '—')}")
+        st.caption(f"**Ended:** {summary.get('ended_at_utc', '—')}")
+        st.caption(f"**Artifacts:** {summary.get('artifacts_dir', '—')}")
+
+    if failure > 0:
+        st.warning(f"{failure} video(s) failed. Check the log above for details.")
+
+    if st.button("Close"):
+        st.rerun()
 
 
 @st.dialog("Large Text Viewer", width="large")
 def _open_large_text_dialog() -> None:
-    title = st.session_state.get("large_text_title", "Large Text")
+    title = st.session_state.get("large_text_title", "")
     content = st.session_state.get("large_text_content", "")
     st.markdown(f"**{title}**")
     st.caption("Press ESC to close.")
     rendered = html.escape(content).replace("\n", "<br>")
     st.markdown(
-        (
-            '<div style="max-height:460px; overflow-y:auto; border:1px solid #d8dee9;'
-            ' padding:0.8rem; border-radius:8px; background:#0f1217; color:#d9e0ee;">'
-            f"{rendered}</div>"
-        ),
+        '<div style="max-height:460px; overflow-y:auto; border:1px solid #d8dee9;'
+        ' padding:0.8rem; border-radius:8px; background:#0f1217; color:#d9e0ee;">'
+        f"{rendered}</div>",
         unsafe_allow_html=True,
     )
 
@@ -268,8 +217,168 @@ def _show_large_text(title: str, content: str) -> None:
     _open_large_text_dialog()
 
 
-tab_process, tab_db = st.tabs(["Process", "Inspect DuckDB"])
+# ── Queries ───────────────────────────────────────────────────────────────────
 
+@st.cache_data(ttl=15)
+def load_videos(
+    db_path: str,
+    search: str,
+    min_success: float,
+    min_views: int,
+    hide_irrelevant: bool,
+    limit: int,
+) -> pd.DataFrame:
+    if not _db_exists(db_path):
+        return pd.DataFrame()
+    s = f"%{search.strip()}%" if search.strip() else "%"
+    irr = "AND (irrelevant IS NULL OR irrelevant = FALSE)" if hide_irrelevant else ""
+    with duckdb.connect(db_path) as con:
+        return con.execute(
+            f"""
+            SELECT
+                v.video_id,
+                v.source_url,
+                v.processed_at,
+                v.video_title,
+                v.uploader,
+                v.views,
+                v.likes,
+                v.saves,
+                v.shares,
+                v.success_score,
+                v.irrelevant,
+                v.irrelevant_reason,
+                COALESCE(v.hashtags_json, '[]') AS hashtags_json,
+                v.transcript_text,
+                v.thumbnail_text,
+                v.raw_digest_json,
+                v.raw_analysis_json,
+                COUNT(vb.book_id) AS book_count
+            FROM videos v
+            LEFT JOIN video_books vb ON v.video_id = vb.video_id
+            WHERE v.success_score >= ?
+              AND v.views >= ?
+              AND (v.video_id LIKE ? OR v.video_title LIKE ? OR v.uploader LIKE ?)
+              {irr}
+            GROUP BY v.video_id, v.source_url, v.processed_at, v.video_title,
+                     v.uploader, v.views, v.likes, v.saves, v.shares,
+                     v.success_score, v.irrelevant, v.irrelevant_reason,
+                     v.hashtags_json, v.transcript_text, v.thumbnail_text,
+                     v.raw_digest_json, v.raw_analysis_json
+            ORDER BY v.processed_at DESC
+            LIMIT ?
+            """,
+            [min_success, min_views, s, s, s, limit],
+        ).df()
+
+
+@st.cache_data(ttl=15)
+def load_books(
+    db_path: str,
+    search: str,
+    min_videos: int,
+    limit: int,
+) -> pd.DataFrame:
+    if not _db_exists(db_path):
+        return pd.DataFrame()
+    s = f"%{search.strip()}%" if search.strip() else "%"
+    with duckdb.connect(db_path) as con:
+        return con.execute(
+            """
+            SELECT
+                b.book_id,
+                b.title,
+                b.author,
+                COALESCE(NULLIF(b.confirmed_title,  ''), b.title)  AS display_title,
+                COALESCE(NULLIF(b.confirmed_author, ''), b.author) AS display_author,
+                b.primary_genre,
+                b.sub_genre,
+                b.cover_image_url,
+                b.average_rating,
+                b.ratings_count,
+                b.published_year,
+                b.isbn,
+                b.page_count,
+                b.publisher,
+                b.description,
+                COALESCE(b.categories_json, '[]') AS categories_json,
+                b.first_seen_at,
+                b.last_seen_at,
+                COUNT(vb.video_id) AS video_count
+            FROM books b
+            LEFT JOIN video_books vb ON b.book_id = vb.book_id
+            WHERE (b.title LIKE ? OR b.author LIKE ?
+                   OR b.confirmed_title LIKE ? OR b.confirmed_author LIKE ?)
+            GROUP BY b.book_id, b.title, b.author, b.confirmed_title, b.confirmed_author,
+                     b.primary_genre, b.sub_genre, b.cover_image_url, b.average_rating,
+                     b.ratings_count, b.published_year, b.isbn, b.page_count,
+                     b.publisher, b.description, b.categories_json,
+                     b.first_seen_at, b.last_seen_at
+            HAVING COUNT(vb.video_id) >= ?
+            ORDER BY video_count DESC, b.last_seen_at DESC
+            LIMIT ?
+            """,
+            [s, s, s, s, min_videos, limit],
+        ).df()
+
+
+@st.cache_data(ttl=15)
+def load_books_for_video(db_path: str, video_id: str) -> pd.DataFrame:
+    if not _db_exists(db_path):
+        return pd.DataFrame()
+    with duckdb.connect(db_path) as con:
+        return con.execute(
+            """
+            SELECT
+                b.book_id,
+                COALESCE(NULLIF(b.confirmed_title,  ''), b.title)  AS title,
+                COALESCE(NULLIF(b.confirmed_author, ''), b.author) AS author,
+                b.cover_image_url,
+                b.average_rating,
+                b.published_year,
+                b.primary_genre,
+                vb.confidence,
+                vb.source
+            FROM books b
+            JOIN video_books vb ON b.book_id = vb.book_id
+            WHERE vb.video_id = ?
+            ORDER BY vb.confidence DESC
+            """,
+            [video_id],
+        ).df()
+
+
+@st.cache_data(ttl=15)
+def load_videos_for_book(db_path: str, book_id: str) -> pd.DataFrame:
+    if not _db_exists(db_path):
+        return pd.DataFrame()
+    with duckdb.connect(db_path) as con:
+        return con.execute(
+            """
+            SELECT
+                v.video_id,
+                v.source_url,
+                v.video_title,
+                v.uploader,
+                v.views,
+                v.success_score,
+                v.processed_at,
+                vb.confidence
+            FROM videos v
+            JOIN video_books vb ON v.video_id = vb.video_id
+            WHERE vb.book_id = ?
+            ORDER BY v.views DESC
+            """,
+            [book_id],
+        ).df()
+
+
+# ── Tabs ──────────────────────────────────────────────────────────────────────
+
+tab_process, tab_videos, tab_books = st.tabs(["Process", "Videos", "Books"])
+
+
+# ─────────────────────────────  PROCESS TAB  ─────────────────────────────────
 with tab_process:
     url = st.text_input("TikTok URL", placeholder="https://www.tiktok.com/@user/video/123")
     run = st.button("Process")
@@ -290,21 +399,11 @@ with tab_process:
         st.json(result.model_dump(mode="json"))
 
     st.divider()
-    st.subheader("Batch E2E Runner")
-    st.caption("Runs scripts/test_booktok_e2e.sh from the UI.")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        max_videos = st.number_input("Max Videos", min_value=1, max_value=100, value=3, step=1)
-    with c2:
-        hashtag = st.text_input("Hashtag", value="booktok")
-    with c3:
-        skip_existing = st.checkbox("Skip Existing In DB", value=True)
-    strict_mode = st.checkbox("Strict Mode", value=True)
-    allow_stub = st.checkbox("Allow Stub Fallback", value=False)
-    custom_search_url = st.text_input("Optional Search URL", value="")
-    run_e2e = st.button("Run E2E Script")
+    st.subheader("Batch E2E Log")
+    st.caption("Output from the E2E runner (controls are in the sidebar).")
 
     if run_e2e:
+        import re as _re
         script_status = st.status("Starting E2E Script", expanded=True)
         status_line = st.empty()
         log_view = st.empty()
@@ -314,7 +413,7 @@ with tab_process:
         env["MAX_VIDEOS"] = str(int(max_videos))
         env["HASHTAG"] = hashtag.strip() or "booktok"
         env["STRICT_MODE"] = "true" if strict_mode else "false"
-        env["LIBRISENSE_ALLOW_STUB_FALLBACK"] = "true" if allow_stub else "false"
+        env["LIBRISENSE_ALLOW_STUB_FALLBACK"] = "false"
         env["LIBRISENSE_DB_PATH"] = settings.db_path
         env["SKIP_EXISTING_IN_DB"] = "true" if skip_existing else "false"
         if custom_search_url.strip():
@@ -323,12 +422,12 @@ with tab_process:
         cmd = ["/bin/bash", str(script_path)]
         lines: list[str] = []
         start = time.time()
+        current_iter = 0
+        lines.append(f"[INFO] UI launching command: {' '.join(cmd)}")
         lines.append(
-            f"[INFO] UI launching command: {' '.join(cmd)}"
-        )
-        lines.append(
-            f"[INFO] UI params max_videos={int(max_videos)} hashtag={env['HASHTAG']} strict_mode={env['STRICT_MODE']} "
-            f"skip_existing={env['SKIP_EXISTING_IN_DB']} db_path={settings.db_path}"
+            f"[INFO] UI params max_videos={int(max_videos)} hashtag={env['HASHTAG']} "
+            f"strict_mode={env['STRICT_MODE']} skip_existing={env['SKIP_EXISTING_IN_DB']} "
+            f"db_path={settings.db_path}"
         )
         log_view.markdown(_render_logs(lines), unsafe_allow_html=True)
         status_line.info("Script started. Streaming logs below...")
@@ -345,12 +444,21 @@ with tab_process:
         script_status.update(label="Running E2E Script", state="running")
         script_status.write("Child process created. Collecting live output.")
 
+        _iter_re = _re.compile(r"\((\d+)\) Processing ")
         if proc.stdout is not None:
-            for raw in proc.stdout:
-                line = raw.rstrip("\n")
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\n")
                 lines.append(line)
                 if len(lines) > 4000:
                     lines = lines[-4000:]
+                m = _iter_re.search(line)
+                if m:
+                    current_iter = int(m.group(1))
+                elapsed_now = time.time() - start
+                sb_status.markdown(
+                    f"**Video {current_iter} / {int(max_videos)}**  \n"
+                    f"Elapsed: {elapsed_now:.0f}s"
+                )
                 log_view.markdown(_render_logs(lines), unsafe_allow_html=True)
 
         return_code = proc.wait()
@@ -361,198 +469,329 @@ with tab_process:
         if return_code == 0:
             status_line.success(f"Run finished successfully in {elapsed:.1f}s.")
             script_status.update(label="E2E Script Completed", state="complete")
+            sb_status.success(f"Done in {elapsed:.0f}s")
         else:
             status_line.error(
                 f"Run failed with exit code {return_code} after {elapsed:.1f}s. Check logs above."
             )
             script_status.update(label="E2E Script Failed", state="error")
+            sb_status.error(f"Failed after {elapsed:.0f}s (exit {return_code})")
 
-with tab_db:
-    st.subheader("DuckDB Results Explorer")
-    st.caption(f"DB Path: {settings.db_path}")
-    c_db1, c_db2 = st.columns([3, 2])
-    with c_db1:
-        confirm_clear = st.checkbox("Enable DB clear action")
-    with c_db2:
-        clear_clicked = st.button(
-            "Clear All Analysis Rows",
-            type="secondary",
-            disabled=not confirm_clear,
-            help="Deletes all rows from books_analysis while keeping the schema.",
+        # Parse summary JSON written by the script and show the stats dialog
+        _summary: dict = {}
+        _summary_path_match = next(
+            (l for l in reversed(lines) if "Summary: " in l), None
         )
-
-    if clear_clicked:
-        deleted = clear_db(settings.db_path)
+        if _summary_path_match:
+            _summary_file = _summary_path_match.split("Summary: ", 1)[-1].strip()
+            try:
+                _summary = json.loads(Path(_summary_file).read_text())
+            except Exception:
+                pass
+        _show_run_summary(_summary, elapsed, return_code)
         st.cache_data.clear()
-        st.success(f"Cleared DuckDB table. Deleted rows: {deleted}")
+
+    if run_enrich:
+        enrich_script = Path(__file__).resolve().parents[1] / "scripts" / "enrich_books.py"
+        enrich_py = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "python"
+        enrich_status = st.status("Starting enrichment…", expanded=True)
+        enrich_log_view = st.empty()
+        env_enr = os.environ.copy()
+        env_enr["LIBRISENSE_DB_PATH"] = settings.db_path
+        if settings.google_books_api_key:
+            env_enr["LIBRISENSE_GOOGLE_BOOKS_API_KEY"] = settings.google_books_api_key
+
+        cmd_enr = [str(enrich_py), str(enrich_script), "--db-path", settings.db_path]
+        enrich_lines: list[str] = []
+        enrich_start = time.time()
+        enrich_lines.append(f"[INFO] Launching: {' '.join(cmd_enr)}")
+        enrich_log_view.markdown(_render_logs(enrich_lines), unsafe_allow_html=True)
+        sb_enrich_status.markdown("Running…")
+
+        proc_enr = subprocess.Popen(
+            cmd_enr,
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=env_enr,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        enrich_status.update(label="Enriching books…", state="running")
+
+        if proc_enr.stdout is not None:
+            for raw_line in proc_enr.stdout:
+                line = raw_line.rstrip("\n")
+                enrich_lines.append(line)
+                if len(enrich_lines) > 2000:
+                    enrich_lines = enrich_lines[-2000:]
+                elapsed_enr = time.time() - enrich_start
+                sb_enrich_status.markdown(f"Running… {elapsed_enr:.0f}s")
+                enrich_log_view.markdown(_render_logs(enrich_lines), unsafe_allow_html=True)
+
+        rc_enr = proc_enr.wait()
+        elapsed_enr = time.time() - enrich_start
+        enrich_lines.append(f"[INFO] Completed exit_code={rc_enr} elapsed_s={elapsed_enr:.1f}")
+        enrich_log_view.markdown(_render_logs(enrich_lines), unsafe_allow_html=True)
+        if rc_enr == 0:
+            enrich_status.update(label="Enrichment complete", state="complete")
+            sb_enrich_status.success(f"Done in {elapsed_enr:.0f}s")
+            st.cache_data.clear()
+        else:
+            enrich_status.update(label="Enrichment failed", state="error")
+            sb_enrich_status.error(f"Failed after {elapsed_enr:.0f}s (exit {rc_enr})")
+
+
+# ─────────────────────────────  VIDEOS TAB  ──────────────────────────────────
+with tab_videos:
+    st.subheader("Videos")
+    st.caption(f"DB: {settings.db_path}")
+
+    # DB management
+    cv1, cv2 = st.columns([3, 2])
+    with cv1:
+        confirm_clear = st.checkbox("Enable DB clear action", key="clear_videos_confirm")
+    with cv2:
+        if st.button("Clear All Data", type="secondary", disabled=not confirm_clear):
+            deleted = clear_db(settings.db_path)
+            st.cache_data.clear()
+            st.success(f"Cleared {deleted} video(s).")
 
     if not _db_exists(settings.db_path):
-        st.warning(
-            "DuckDB file not found yet. Run the pipeline first or set LIBRISENSE_DB_PATH."
-        )
+        st.warning("No database yet — run the pipeline first.")
     else:
-        col1, col2, col3, col4 = st.columns([2, 1, 1, 1])
-        with col1:
-            search = st.text_input("Search", placeholder="video id / title / author / genre")
-        with col2:
-            min_success = st.number_input("Min Success Score", value=0.0, step=1.0)
-        with col3:
-            min_views = st.number_input("Min Views", value=0, step=1000)
-        with col4:
-            limit = st.number_input("Rows", min_value=10, max_value=1000, value=200, step=10)
+        f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+        with f1:
+            v_search = st.text_input("Search", placeholder="video id / title / uploader",
+                                     key="v_search")
+        with f2:
+            v_min_success = st.number_input("Min Success Score", value=0.0, step=1.0,
+                                            key="v_min_success")
+        with f3:
+            v_min_views = st.number_input("Min Views", value=0, step=1000, key="v_min_views")
+        with f4:
+            v_limit = st.number_input("Rows", min_value=10, max_value=1000, value=200, step=10,
+                                      key="v_limit")
+        v_hide_irr = st.checkbox("Hide irrelevant videos", value=True, key="v_hide_irr")
 
-        hide_irrelevant = st.checkbox("Hide irrelevant videos", value=True,
-                                      help="Irrelevant = skipped early (e.g. transcript too short)")
-
-        rows = load_analysis_rows(
+        videos = load_videos(
             settings.db_path,
-            search=search,
-            min_success=float(min_success),
-            min_views=int(min_views),
-            limit=int(limit),
-            hide_irrelevant=hide_irrelevant,
+            search=v_search,
+            min_success=float(v_min_success),
+            min_views=int(v_min_views),
+            hide_irrelevant=v_hide_irr,
+            limit=int(v_limit),
         )
 
-        if rows.empty:
-            st.info("No rows match the current filters.")
+        if videos.empty:
+            st.info("No videos match the current filters.")
         else:
-            irrelevant_count = int(rows["irrelevant"].sum()) if "irrelevant" in rows.columns else 0
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Rows", len(rows))
-            m2.metric("Avg Success", f"{rows['success_score'].mean():.2f}")
-            m3.metric("Avg Views", f"{rows['views'].mean():.0f}")
-            m4.metric("Irrelevant", irrelevant_count, help="Videos skipped due to short/empty transcript")
+            irr_count = int(videos["irrelevant"].sum()) if "irrelevant" in videos.columns else 0
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Videos", len(videos))
+            m2.metric("Unique books (loaded)", int(videos["book_count"].sum()))
+            m3.metric("Avg Success", f"{videos['success_score'].mean():.2f}")
+            m4.metric("Avg Views", f"{videos['views'].mean():.0f}")
+            m5.metric("Irrelevant", irr_count)
 
-            view_rows = rows.copy()
-            view_rows["transcript_text"] = view_rows["transcript_text"].fillna("").astype(str)
-            for column in ("spacy_entities_json", "llm_entities_json"):
-                view_rows[column] = view_rows[column].fillna("[]").astype(str)
-            view_rows["hashtags"] = view_rows["hashtags_json"].apply(
-                lambda v: "  ".join(
-                    (t if t.startswith("#") else f"#{t}") for t in json.loads(v or "[]")
-                )
+            view_v = videos.copy()
+            view_v["hashtags"] = view_v["hashtags_json"].apply(
+                lambda x: _fmt_tags(x or "[]")
             )
-            view_rows = view_rows.drop(columns=["hashtags_json"])
+            display_cols = [
+                "video_id", "source_url", "processed_at", "video_title", "uploader",
+                "views", "success_score", "book_count", "irrelevant", "hashtags",
+            ]
+            view_v = view_v[display_cols]
 
-            table_event = st.dataframe(
-                view_rows,
+            v_event = st.dataframe(
+                view_v,
                 use_container_width=True,
                 hide_index=True,
                 on_select="rerun",
                 selection_mode="single-row",
                 column_config={
                     "source_url": st.column_config.LinkColumn(
-                        "Source URL",
-                        help="Click to open the TikTok source video.",
-                        display_text="Open TikTok",
+                        "Source URL", display_text="Open TikTok"
                     ),
-                    "transcript_text": st.column_config.TextColumn("Transcript (Preview)"),
-                    "spacy_entities_json": st.column_config.TextColumn("spaCy Entities (Preview)"),
-                    "llm_entities_json": st.column_config.TextColumn("LLM Entities (Preview)"),
-                    "irrelevant": st.column_config.CheckboxColumn(
-                        "Irrelevant",
-                        help="Video was skipped early (e.g. transcript too short)",
-                    ),
-                    "irrelevant_reason": st.column_config.TextColumn("Skip Reason"),
+                    "book_count": st.column_config.NumberColumn("Books"),
+                    "success_score": st.column_config.NumberColumn("Score", format="%.2f"),
+                    "irrelevant": st.column_config.CheckboxColumn("Irrelevant"),
                     "hashtags": st.column_config.TextColumn("Hashtags"),
+                    "video_title": st.column_config.TextColumn("Video Title"),
                 },
             )
 
-            st.markdown("### Row Inspector")
-            selected_indices = table_event.selection.rows
-            if not selected_indices:
-                st.info("Click a row in the table above to inspect it.")
+            st.markdown("### Video Inspector")
+            sel_v = v_event.selection.rows
+            if not sel_v:
+                st.info("Click a row to inspect the video.")
             else:
-                selected = rows.iloc[selected_indices[0]]
-                detail = load_analysis_detail(
-                    settings.db_path,
-                    run_id=str(selected["run_id"]),
-                    video_id=str(selected["video_id"]),
-                )
+                row = videos.iloc[sel_v[0]]
+                vid = str(row["video_id"])
 
-            if selected_indices and detail is not None:
-                if selected.get("irrelevant"):
-                    st.warning(
-                        f"This video was marked **irrelevant** and skipped: "
-                        f"`{selected.get('irrelevant_reason', 'unknown reason')}`"
-                    )
-                st.markdown(f"[Open Source URL]({detail['source_url'] or selected['source_url']})")
-                raw_tags = json.loads(rows.iloc[selected_indices[0]].get("hashtags_json") or "[]")
-                if raw_tags:
-                    tag_pills = "  ".join(
-                        f"`{'#' + t if not t.startswith('#') else t}`" for t in raw_tags
-                    )
-                    st.markdown(f"**Hashtags:** {tag_pills}")
-                c1, c2, c3 = st.columns(3)
-                c1.write("**Entities**")
-                c1.json(json.loads(detail["entities_json"]))
-                c2.write("**Major Tropes**")
-                c2.json(json.loads(detail["major_tropes_json"]))
-                c3.write("**Micro Hooks**")
-                c3.json(json.loads(detail["micro_hooks_json"]))
+                if row.get("irrelevant"):
+                    st.warning(f"Marked irrelevant: `{row.get('irrelevant_reason', '')}`")
 
-                st.markdown("### Books Found")
-                books = json.loads(detail["books_json"])
-                if books:
-                    for i, book in enumerate(books):
-                        enr = book.get("enrichment") or {}
-                        label = book.get("title", "Unknown")
-                        if enr.get("confirmed_title"):
-                            label = enr["confirmed_title"]
-                        if enr.get("average_rating"):
-                            label += f"  ★ {enr['average_rating']:.1f}"
-                        with st.expander(f"Book {i+1}: {label}"):
-                            det_col, enr_col = st.columns(2)
-                            with det_col:
-                                st.markdown("**Detected**")
-                                st.write(f"Title: {book.get('title', '—')}")
-                                st.write(f"Author: {book.get('author') or '—'}")
-                                st.write(f"Confidence: {book.get('confidence', 0.0):.2f}")
-                                st.write(f"Source: {book.get('source') or '—'}")
-                                st.write(f"Genre: {book.get('primary_genre') or '—'} / {book.get('sub_genre') or '—'}")
-                            with enr_col:
-                                if enr:
-                                    st.markdown("**Google Books**")
-                                    if enr.get("cover_image_url"):
-                                        st.image(enr["cover_image_url"], width=80)
-                                    st.write(f"Title: {enr.get('confirmed_title') or '—'}")
-                                    st.write(f"Author: {enr.get('confirmed_author') or '—'}")
-                                    st.write(f"Published: {enr.get('published_year') or '—'}")
-                                    st.write(f"Pages: {enr.get('page_count') or '—'}")
-                                    st.write(f"Publisher: {enr.get('publisher') or '—'}")
-                                    st.write(f"ISBN: {enr.get('isbn') or '—'}")
-                                    if enr.get("average_rating"):
-                                        st.write(f"Rating: ★ {enr['average_rating']:.1f} ({enr.get('ratings_count', 0):,} ratings)")
-                                    if enr.get("categories"):
-                                        st.write(f"Categories: {', '.join(enr['categories'])}")
-                                    if enr.get("description"):
-                                        st.caption(enr["description"][:300] + ("…" if len(enr["description"]) > 300 else ""))
-                                else:
-                                    st.caption("No enrichment data")
+                st.markdown(f"[Open TikTok]({row['source_url']})")
+
+                tags = json.loads(row.get("hashtags_json") or "[]")
+                if tags:
+                    pills = "  ".join(
+                        f"`{'#'+t if not t.startswith('#') else t}`" for t in tags
+                    )
+                    st.markdown(f"**Hashtags:** {pills}")
+
+                st.markdown("#### Books in this video")
+                linked_books = load_books_for_video(settings.db_path, vid)
+                if linked_books.empty:
+                    st.info("No books linked to this video.")
                 else:
-                    st.info("No books parsed from metadata")
+                    for _, brow in linked_books.iterrows():
+                        label = brow["title"]
+                        if brow.get("average_rating"):
+                            label += f"  ★ {brow['average_rating']:.1f}"
+                        with st.expander(label):
+                            bc1, bc2 = st.columns([1, 4])
+                            with bc1:
+                                if brow.get("cover_image_url"):
+                                    st.image(brow["cover_image_url"], width=80)
+                            with bc2:
+                                st.write(f"**Author:** {brow.get('author') or '—'}")
+                                st.write(f"**Genre:** {brow.get('primary_genre') or '—'}")
+                                st.write(f"**Published:** {brow.get('published_year') or '—'}")
+                                st.write(f"**Confidence:** {brow.get('confidence', 0):.2f}")
+                                st.write(f"**Source:** {brow.get('source') or '—'}")
 
-                st.markdown("### Large Text Fields")
-                t1, t2, t3, t4 = st.columns(4)
-                row_key = selected_indices[0]
-                with t1:
-                    if st.button("Open Transcript", key=f"open_transcript_{row_key}"):
-                        _show_large_text("Transcript", detail["transcript_text"])
-                with t2:
-                    thumb_label = "Open Thumbnail OCR" + ("" if detail["thumbnail_text"] else " (empty)")
-                    if st.button(thumb_label, key=f"open_thumb_{row_key}", disabled=not detail["thumbnail_text"]):
-                        _show_large_text("Thumbnail OCR Text", detail["thumbnail_text"])
-                with t3:
-                    if st.button("Open spaCy Entities JSON", key=f"open_spacy_{row_key}"):
-                        _show_large_text("spaCy Entities JSON", detail["spacy_entities_json"])
-                with t4:
-                    if st.button("Open LLM Entities JSON", key=f"open_llm_{row_key}"):
-                        _show_large_text("LLM Entities JSON", detail["llm_entities_json"])
+                st.markdown("#### Raw data")
+                tk = sel_v[0]
+                tc1, tc2, tc3 = st.columns(3)
+                with tc1:
+                    if st.button("Transcript", key=f"vt_{tk}"):
+                        _show_large_text("Transcript", row.get("transcript_text") or "")
+                with tc2:
+                    has_thumb = bool(row.get("thumbnail_text"))
+                    lbl = "Thumbnail OCR" + ("" if has_thumb else " (empty)")
+                    if st.button(lbl, key=f"vth_{tk}", disabled=not has_thumb):
+                        _show_large_text("Thumbnail OCR", row.get("thumbnail_text") or "")
+                with tc3:
+                    if st.button("Raw Analysis JSON", key=f"vr_{tk}"):
+                        _show_large_text("Raw Analysis JSON", row.get("raw_analysis_json") or "{}")
 
-                with st.expander("Raw Digest JSON"):
-                    st.json(json.loads(detail["raw_digest_json"]))
-                with st.expander("Raw Analysis JSON"):
-                    st.json(json.loads(detail["raw_analysis_json"]))
+
+# ─────────────────────────────  BOOKS TAB  ───────────────────────────────────
+with tab_books:
+    st.subheader("Books")
+    st.caption("Deduplicated across all processed videos.")
+
+    if not _db_exists(settings.db_path):
+        st.warning("No database yet — run the pipeline first.")
+    else:
+        bf1, bf2, bf3 = st.columns([3, 1, 1])
+        with bf1:
+            b_search = st.text_input("Search", placeholder="title / author", key="b_search")
+        with bf2:
+            b_min_videos = st.number_input("Min Videos", value=0, step=1, key="b_min_videos")
+        with bf3:
+            b_limit = st.number_input("Rows", min_value=10, max_value=1000, value=200, step=10,
+                                      key="b_limit")
+
+        books = load_books(
+            settings.db_path,
+            search=b_search,
+            min_videos=int(b_min_videos),
+            limit=int(b_limit),
+        )
+
+        if books.empty:
+            st.info("No books match the current filters.")
+        else:
+            bm1, bm2, bm3 = st.columns(3)
+            bm1.metric("Books", len(books))
+            bm2.metric("Enriched", int((books["average_rating"] > 0).sum()))
+            bm3.metric("Avg Rating", f"{books.loc[books['average_rating'] > 0, 'average_rating'].mean():.2f}"
+                       if (books["average_rating"] > 0).any() else "—")
+
+            view_b = books[[
+                "cover_image_url", "display_title", "display_author",
+                "primary_genre", "average_rating", "published_year",
+                "isbn", "video_count",
+            ]].copy()
+
+            b_event = st.dataframe(
+                view_b,
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                column_config={
+                    "cover_image_url": st.column_config.ImageColumn("Cover", width="small"),
+                    "display_title": st.column_config.TextColumn("Title"),
+                    "display_author": st.column_config.TextColumn("Author"),
+                    "primary_genre": st.column_config.TextColumn("Genre"),
+                    "average_rating": st.column_config.NumberColumn("Rating", format="★ %.1f"),
+                    "published_year": st.column_config.TextColumn("Year"),
+                    "isbn": st.column_config.TextColumn("ISBN"),
+                    "video_count": st.column_config.NumberColumn("Videos"),
+                },
+            )
+
+            st.markdown("### Book Inspector")
+            sel_b = b_event.selection.rows
+            if not sel_b:
+                st.info("Click a row to inspect the book.")
+            else:
+                brow = books.iloc[sel_b[0]]
+                book_id = str(brow["book_id"])
+
+                bi1, bi2 = st.columns([1, 4])
+                with bi1:
+                    if brow.get("cover_image_url"):
+                        st.image(brow["cover_image_url"], width=120)
+                with bi2:
+                    st.markdown(f"### {brow.get('display_title') or brow.get('title')}")
+                    st.markdown(f"**{brow.get('display_author') or brow.get('author') or '—'}**")
+                    cols = st.columns(4)
+                    cols[0].metric("Rating", f"★ {brow['average_rating']:.1f}"
+                                   if brow.get("average_rating") else "—")
+                    cols[1].metric("Videos", int(brow["video_count"]))
+                    cols[2].metric("Pages", int(brow["page_count"]) if brow.get("page_count") else "—")
+                    cols[3].metric("Year", brow.get("published_year") or "—")
+
+                    details = []
+                    if brow.get("isbn"):
+                        details.append(f"ISBN: {brow['isbn']}")
+                    if brow.get("publisher"):
+                        details.append(f"Publisher: {brow['publisher']}")
+                    if brow.get("primary_genre"):
+                        details.append(f"Genre: {brow['primary_genre']} / {brow.get('sub_genre') or '—'}")
+                    cats = json.loads(brow.get("categories_json") or "[]")
+                    if cats:
+                        details.append(f"Categories: {', '.join(cats)}")
+                    for d in details:
+                        st.caption(d)
+
+                if brow.get("description"):
+                    st.markdown(brow["description"][:500] + ("…" if len(brow["description"]) > 500 else ""))
+
+                st.markdown("#### Appears in videos")
+                linked_vids = load_videos_for_book(settings.db_path, book_id)
+                if linked_vids.empty:
+                    st.info("No linked videos found.")
+                else:
+                    lv_event = st.dataframe(
+                        linked_vids,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "source_url": st.column_config.LinkColumn(
+                                "Source URL", display_text="Open TikTok"
+                            ),
+                            "video_title": st.column_config.TextColumn("Video Title"),
+                            "success_score": st.column_config.NumberColumn("Score", format="%.2f"),
+                            "confidence": st.column_config.NumberColumn("Confidence", format="%.2f"),
+                        },
+                    )
 
 st.divider()
-st.caption("Use Process to run new URLs and Inspect DuckDB to analyze historical results.")
+st.caption("Use Process to run new URLs · Videos to browse processed content · Books to explore the library.")

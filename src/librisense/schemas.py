@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class Identity(BaseModel):
@@ -71,6 +73,11 @@ class Book(BaseModel):
 
     # Populated by the enrichment stage when a Google Books match is found
     enrichment: Optional[BookEnrichment] = None
+
+    @field_validator("author", "primary_genre", "sub_genre", "source", mode="before")
+    @classmethod
+    def _coerce_none_to_str(cls, v: Any) -> Any:
+        return v if v is not None else ""
 
     # Optional detailed analysis if available
     mechanicals: Optional[Mechanicals] = None

@@ -3,6 +3,7 @@ pyproject.toml
 src/librisense/__init__.py
 src/librisense/cli.py
 src/librisense/config.py
+src/librisense/image_analysis.py
 src/librisense/logging_utils.py
 src/librisense/schemas.py
 src/librisense/storage.py
@@ -12,8 +13,11 @@ src/librisense.egg-info/dependency_links.txt
 src/librisense.egg-info/entry_points.txt
 src/librisense.egg-info/requires.txt
 src/librisense.egg-info/top_level.txt
+src/librisense/pipeline/distillation.py
+src/librisense/pipeline/enrichment.py
+src/librisense/pipeline/inference.py
+src/librisense/pipeline/ingestion.py
 src/librisense/pipeline/orchestrator.py
-src/librisense/pipeline/stages.py
 tests/test_pipeline.py
 tests/test_schema.py
 tests/test_storage.py

@@ -16,6 +16,10 @@ Requires-Dist: faster-whisper>=1.1.0; extra == "ai"
 Requires-Dist: spacy>=3.8.0; extra == "ai"
 Provides-Extra: scrape
 Requires-Dist: playwright>=1.53.0; extra == "scrape"
+Provides-Extra: vision
+Requires-Dist: pillow>=10.0.0; extra == "vision"
+Requires-Dist: pytesseract>=0.3.10; extra == "vision"
+Requires-Dist: easyocr>=1.7.0; extra == "vision"
 
 # LibriSense
 

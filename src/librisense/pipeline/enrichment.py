@@ -23,6 +23,12 @@ def _build_query(book: Book) -> str:
     return " ".join(parts)
 
 
+def _build_fuzzy_query(title: str) -> str:
+    """Unquoted word-level intitle search — tolerates wrong/missing articles."""
+    words = " ".join(w for w in title.split() if w.lower() not in {"a", "an", "the"})
+    return f"intitle:{words}"
+
+
 def _parse_response(data: dict) -> Optional[BookEnrichment]:
     items = data.get("items")
     if not items:
@@ -62,13 +68,11 @@ def _parse_response(data: dict) -> Optional[BookEnrichment]:
     )
 
 
-async def _fetch_from_google(
-    book: Book,
+async def _google_query(
+    query: str,
     client: httpx.AsyncClient,
-    settings: Settings,
-    run_id: str,
+    api_key: str,
 ) -> Optional[BookEnrichment]:
-    query = _build_query(book)
     params: dict[str, str] = {
         "q": query,
         "maxResults": "1",
@@ -79,13 +83,63 @@ async def _fetch_from_google(
         ),
         "langRestrict": "en",
     }
-    if settings.google_books_api_key:
-        params["key"] = settings.google_books_api_key
+    if api_key:
+        params["key"] = api_key
 
-    with trace_span("enrichment.google_books", {"run_id": run_id, "title": book.title}):
+    for attempt in range(4):
         response = await client.get(_GOOGLE_BOOKS_URL, params=params, timeout=10.0)
-    response.raise_for_status()
-    return _parse_response(response.json())
+        if response.status_code < 500:
+            response.raise_for_status()
+            return _parse_response(response.json())
+        wait = 2 ** attempt
+        logger.warning("google_books.retry status=%s attempt=%s wait=%ss query=%r",
+                       response.status_code, attempt + 1, wait, query[:80])
+        await asyncio.sleep(wait)
+
+    response.raise_for_status()  # re-raise after exhausting retries
+    return None  # unreachable
+
+
+async def _fetch_from_google(
+    book: Book,
+    client: httpx.AsyncClient,
+    settings: Settings,
+    run_id: str,
+) -> Optional[BookEnrichment]:
+    api_key = settings.google_books_api_key
+    with trace_span("enrichment.google_books", {"run_id": run_id, "title": book.title}):
+        # 1. Exact match
+        result = await _google_query(_build_query(book), client, api_key)
+        if result:
+            return result
+
+        # 2. Retry with "The " prefix
+        if not book.title.lower().startswith("the "):
+            retry_book = book.model_copy(update={"title": "The " + book.title})
+            result = await _google_query(_build_query(retry_book), client, api_key)
+            if result:
+                logger.info("enrichment.retry_the run_id=%s title=%r confirmed=%r",
+                            run_id, book.title, result.confirmed_title)
+                return result
+
+        # 3. Exact title, no author (helps when LLM got the author wrong)
+        if book.author:
+            title_only_book = book.model_copy(update={"author": ""})
+            result = await _google_query(_build_query(title_only_book), client, api_key)
+            if result:
+                logger.info("enrichment.retry_no_author run_id=%s title=%r confirmed=%r",
+                            run_id, book.title, result.confirmed_title)
+                return result
+
+        # 4. Fuzzy: unquoted keywords, no author — only for short titles (≤4 words)
+        #    where the main issue is a wrong/missing article, not a garbled title.
+        if len(book.title.split()) <= 4:
+            result = await _google_query(_build_fuzzy_query(book.title), client, api_key)
+            if result:
+                logger.info("enrichment.retry_fuzzy run_id=%s title=%r confirmed=%r",
+                            run_id, book.title, result.confirmed_title)
+            return result
+        return None
 
 
 async def enrich_books(
@@ -137,8 +191,9 @@ async def enrich_books(
                         run_id, book.title, result.confirmed_title, result.average_rating,
                     )
                 else:
-                    logger.warning(
-                        "enrichment.no_match run_id=%s title=%r", run_id, book.title,
+                    logger.error(
+                        "enrichment.no_match run_id=%s title=%r author=%r",
+                        run_id, book.title, book.author,
                     )
             except Exception:
                 logger.error(

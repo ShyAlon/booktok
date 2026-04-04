@@ -13,6 +13,21 @@ from librisense.logging_utils import trace_span
 
 logger = logging.getLogger(__name__)
 
+_SKIP_PATTERNS = (
+    "log in for access",
+    "login for access",
+    "this post may not be comfortable",
+    "video is private",
+    "this video is unavailable",
+    "account may be suspended",
+    "unable to download",
+    "not available in your country",
+)
+
+
+class IngestionSkipError(RuntimeError):
+    """Raised when a video should be skipped (access-denied, private, etc.)."""
+
 
 @dataclass(frozen=True)
 class IngestionResult:
@@ -55,12 +70,11 @@ async def _run_cmd(args: list[str], timeout_seconds: int, run_id: str) -> str:
 
     if proc.returncode != 0:
         elapsed = time.perf_counter() - t0
-        raise RuntimeError(
-            (
-                f"command failed ({elapsed:.3f}s): {command}\n"
-                f"stderr={stderr.decode(errors='ignore')}"
-            )
-        )
+        stderr_text = stderr.decode(errors="ignore")
+        msg = f"command failed ({elapsed:.3f}s): {command}\nstderr={stderr_text}"
+        if any(p in stderr_text.lower() for p in _SKIP_PATTERNS):
+            raise IngestionSkipError(msg)
+        raise RuntimeError(msg)
     elapsed = time.perf_counter() - t0
     logger.debug("command.done run_id=%s command=%s elapsed=%.3fs", run_id, command, elapsed)
     return stdout.decode(errors="ignore")

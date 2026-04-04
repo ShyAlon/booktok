@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 MAX_VIDEOS="${MAX_VIDEOS:-3}"
+FETCH_LIMIT=$(( MAX_VIDEOS * 5 > 20 ? MAX_VIDEOS * 5 : 20 ))
 HASHTAG="${HASHTAG:-booktok}"
 TIKTOK_SEARCH_URL="${TIKTOK_SEARCH_URL:-https://www.tiktok.com/search?q=${HASHTAG}}"
 MODEL_NAME="${LIBRISENSE_MODEL:-llama3.1:8b}"
@@ -243,43 +244,6 @@ PY
   log "INFO" "Playwright fallback ready. chromium_path=${browser_path}"
 }
 
-scrape_urls_with_ytdlp() {
-  local search_url="${TIKTOK_SEARCH_URL}"
-  local out_file="$1"
-  local tmp_file="${RUN_DIR}/ytdlp_urls_raw.txt"
-  local stderr_file="${RUN_DIR}/ytdlp_stderr.log"
-  local started
-  started="$(date +%s)"
-  : >"${tmp_file}"
-  : >"${stderr_file}"
-  log "INFO" "URL source attempt=ytdlp start search_url=${search_url} limit=${MAX_VIDEOS}"
-
-  if yt-dlp \
-    --no-warnings \
-    --skip-download \
-    --playlist-end "${MAX_VIDEOS}" \
-    --print "%(webpage_url)s" \
-    "${search_url}" >"${tmp_file}" 2>"${stderr_file}"; then
-    cat "${stderr_file}" >>"${TRACE_LOG}" || true
-    grep -E '^https://www\.tiktok\.com/@[^/]+/video/[0-9]+(\?.*)?$' "${tmp_file}" \
-      | awk '!seen[$0]++' \
-      | head -n "${MAX_VIDEOS}" >"${out_file}"
-    local elapsed
-    elapsed=$(( $(date +%s) - started ))
-    log "INFO" "URL source attempt=ytdlp done elapsed_s=${elapsed}"
-    log_url_file_preview "${tmp_file}" "ytdlp.raw"
-    log_url_file_preview "${out_file}" "ytdlp.filtered"
-    SCRAPE_LAST_REASON="ytdlp succeeded"
-    return 0
-  fi
-  cat "${stderr_file}" >>"${TRACE_LOG}" || true
-  local elapsed
-  elapsed=$(( $(date +%s) - started ))
-  SCRAPE_LAST_REASON="ytdlp failed"
-  log "WARN" "URL source attempt=ytdlp failed elapsed_s=${elapsed}"
-  log_tail_if_exists "${stderr_file}" "ytdlp.stderr"
-  return 1
-}
 
 scrape_urls_with_playwright() {
   local out_file="$1"
@@ -297,11 +261,11 @@ scrape_urls_with_playwright() {
   fi
   [[ -x "${py}" ]] || { log "WARN" "Skipping Playwright fallback: python missing at ${py}"; return 1; }
   [[ -f "${script_path}" ]] || { log "WARN" "Skipping Playwright fallback: scraper missing at ${script_path}"; return 1; }
-  log "INFO" "URL source attempt=playwright start search_url=${TIKTOK_SEARCH_URL} limit=${MAX_VIDEOS} script=${script_path}"
+  log "INFO" "URL source attempt=playwright start search_url=${TIKTOK_SEARCH_URL} limit=${FETCH_LIMIT} script=${script_path}"
 
   if "${py}" "${script_path}" \
     --search-url "${TIKTOK_SEARCH_URL}" \
-    --limit "${MAX_VIDEOS}" \
+    --limit "${FETCH_LIMIT}" \
     --out "${out_file}" \
     --debug-file "${debug_json}" >>"${TRACE_LOG}" 2>"${stderr_file}"; then
     cat "${stderr_file}" >>"${TRACE_LOG}" || true
@@ -368,7 +332,7 @@ scrape_urls_with_html() {
     return 1
   fi
 
-  python3 - "${html_file}" "${out_file}" "${MAX_VIDEOS}" <<'PY'
+  python3 - "${html_file}" "${out_file}" "${FETCH_LIMIT}" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -417,7 +381,7 @@ scrape_urls_with_amp_html() {
     return 1
   fi
 
-  python3 - "${html_file}" "${out_file}" "${MAX_VIDEOS}" <<'PY'
+  python3 - "${html_file}" "${out_file}" "${FETCH_LIMIT}" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -526,7 +490,7 @@ scrape_urls_from_file() {
     | grep -E '^https://www\.tiktok\.com/@[^/]+/video/[0-9]+(\?.*)?$' \
     | grep -Ev '^https://www\.tiktok\.com/@example/video/[0-9]+' \
     | awk '!seen[$0]++' \
-    | head -n "${MAX_VIDEOS}" >"${out_file}" || true
+    | head -n "${FETCH_LIMIT}" >"${out_file}" || true
   log_url_file_preview "${out_file}" "${label}.filtered"
   if [[ "$(count_video_urls_in_file "${out_file}")" -eq 0 ]]; then
     SCRAPE_LAST_REASON="${label} returned zero URLs"
@@ -580,29 +544,24 @@ collect_urls() {
     log "INFO" "Using URLS_FILE=${URLS_FILE}"
     grep -Ev '^\s*(#|$)' "${URLS_FILE}" | head -n "${MAX_VIDEOS}" >"${URLS_OUT}"
   else
-    if scrape_urls_with_ytdlp "${URLS_OUT}"; then
-      log "INFO" "Collected URLs using yt-dlp hashtag scraping."
+    if scrape_urls_with_playwright "${URLS_OUT}"; then
+      log "INFO" "Collected URLs using Playwright scraping."
+    elif scrape_urls_with_html "${URLS_OUT}"; then
+      log "INFO" "Collected URLs using HTML fallback scraping."
+    elif scrape_urls_with_amp_html "${URLS_OUT}"; then
+      log "INFO" "Collected URLs using AMP hashtag fallback scraping."
+    elif scrape_urls_from_duckdb "${URLS_OUT}"; then
+      log "WARN" "Online scraping failed. Reusing URLs from DuckDB history."
+    elif scrape_urls_from_file "${LAST_GOOD_URLS}" "${URLS_OUT}" "last_good"; then
+      log "WARN" "Online scraping failed. Reusing last_good_urls cache."
+    elif scrape_urls_from_file "${SEED_URLS_FILE}" "${URLS_OUT}" "seed"; then
+      log "WARN" "Online scraping failed. Using seed URLs file: ${SEED_URLS_FILE}"
     else
-      log "WARN" "yt-dlp hashtag scraping failed. Trying Playwright fallback scraping."
-      if scrape_urls_with_playwright "${URLS_OUT}"; then
-        log "INFO" "Collected URLs using Playwright scraping."
-      elif scrape_urls_with_html "${URLS_OUT}"; then
-        log "INFO" "Collected URLs using HTML fallback scraping."
-      elif scrape_urls_with_amp_html "${URLS_OUT}"; then
-        log "INFO" "Collected URLs using AMP hashtag fallback scraping."
-      elif scrape_urls_from_duckdb "${URLS_OUT}"; then
-        log "WARN" "Online scraping failed. Reusing URLs from DuckDB history."
-      elif scrape_urls_from_file "${LAST_GOOD_URLS}" "${URLS_OUT}" "last_good"; then
-        log "WARN" "Online scraping failed. Reusing last_good_urls cache."
-      elif scrape_urls_from_file "${SEED_URLS_FILE}" "${URLS_OUT}" "seed"; then
-        log "WARN" "Online scraping failed. Using seed URLs file: ${SEED_URLS_FILE}"
-      else
-        log "ERROR" "Failed to collect URLs via yt-dlp, Playwright, hashtag HTML, AMP HTML, and DuckDB history."
-        log "ERROR" "Last scrape failure reason: ${SCRAPE_LAST_REASON}"
-        log_tail_if_exists "${TRACE_LOG}" "trace.tail"
-        log "ERROR" "Tip: provide URLS_FILE=<path> or create ${SEED_URLS_FILE} with explicit TikTok video URLs."
-        return 1
-      fi
+      log "ERROR" "Failed to collect URLs via Playwright, hashtag HTML, AMP HTML, and DuckDB history."
+      log "ERROR" "Last scrape failure reason: ${SCRAPE_LAST_REASON}"
+      log_tail_if_exists "${TRACE_LOG}" "trace.tail"
+      log "ERROR" "Tip: provide URLS_FILE=<path> or create ${SEED_URLS_FILE} with explicit TikTok video URLs."
+      return 1
     fi
   fi
 
@@ -611,15 +570,14 @@ collect_urls() {
   local filtered="${RUN_DIR}/urls_db_filtered.txt"
   grep -E '^https://www\.tiktok\.com/@[^/]+/video/[0-9]+(\?.*)?$' "${URLS_OUT}" \
     | grep -Ev '^https://www\.tiktok\.com/@example/video/[0-9]+' \
-    | awk '!seen[$0]++' \
-    | head -n "${MAX_VIDEOS}" >"${sanitized}" || true
+    | awk '!seen[$0]++' >"${sanitized}" || true
   filter_existing_urls_from_db "${sanitized}" "${filtered}"
-  mv "${filtered}" "${URLS_OUT}"
+  head -n "${MAX_VIDEOS}" "${filtered}" >"${URLS_OUT}" || true
   log_url_file_preview "${URLS_OUT}" "urls.sanitized"
 
   count="$(grep -c '^https://www\.tiktok\.com/' "${URLS_OUT}" || true)"
   if [[ "${count}" -eq 0 ]]; then
-    log "ERROR" "No valid TikTok URLs found after filtering placeholders."
+    log "ERROR" "No valid TikTok URLs found after filtering. All ${FETCH_LIMIT} candidate(s) may already be in DB."
     return 1
   fi
   log "INFO" "Collected ${count} video URLs. Saved to ${URLS_OUT}"

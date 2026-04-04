@@ -9,7 +9,7 @@ from librisense.logging_utils import trace_span
 from librisense.pipeline.distillation import distill_video
 from librisense.pipeline.enrichment import enrich_books
 from librisense.pipeline.inference import build_irrelevant_analysis, infer_book_analysis
-from librisense.pipeline.ingestion import ingest_video
+from librisense.pipeline.ingestion import IngestionSkipError, ingest_video
 from librisense.schemas import BookAnalysis, VideoDigest
 from librisense.storage import persist_analysis
 
@@ -21,63 +21,82 @@ async def run_pipeline(source_url: str, settings: Settings) -> BookAnalysis:
     logger.info("pipeline.start run_id=%s source_url=%s", run_id, source_url)
     t0 = time.perf_counter()
     with trace_span("pipeline.run", {"run_id": run_id, "source_url": source_url}):
-        ingestion = await ingest_video(source_url, settings=settings, run_id=run_id)
-        t1 = time.perf_counter()
-
-        # Fail-early: skip videos whose hashtags are on the skip list (before expensive transcription)
-        video_tags = {tag.lstrip("#").lower() for tag in ingestion.tags}
-        matched = video_tags & settings.skip_hashtags
-        if matched:
-            matched_tag = next(iter(matched))
+        try:
+            ingestion = await ingest_video(source_url, settings=settings, run_id=run_id)
+        except IngestionSkipError:
             logger.warning(
-                "pipeline.irrelevant run_id=%s video_id=%s reason=skip_hashtag tag=%s",
-                run_id,
-                ingestion.video_id,
-                matched_tag,
+                "pipeline.irrelevant run_id=%s source_url=%s reason=ingestion_access_denied",
+                run_id, source_url,
             )
+            video_id = source_url.rstrip("/").rsplit("/", maxsplit=1)[-1] or "unknown"
             stub_digest = VideoDigest(
-                video_id=ingestion.video_id,
-                source_url=ingestion.source_url,
-                transcript="",
-                entities=[],
-                likes=ingestion.likes,
-                shares=ingestion.shares,
-                saves=ingestion.saves,
-                views=ingestion.views,
-                title=ingestion.title,
-                description=ingestion.description,
-                uploader=ingestion.uploader,
-                duration=ingestion.duration,
-                comment_count=ingestion.comment_count,
-                tags=ingestion.tags,
-                thumbnail_url=ingestion.thumbnail_url,
-                upload_date=ingestion.upload_date,
+                video_id=video_id, source_url=source_url,
+                transcript="", entities=[], likes=0, shares=0, saves=0, views=0,
+                title="", description="", uploader="", duration=0,
+                comment_count=0, tags=[], thumbnail_url="", upload_date="",
             )
             analysis = build_irrelevant_analysis(
-                stub_digest, settings, reason=f"skip_hashtag:#{matched_tag}"
+                stub_digest, settings, reason=f"ingestion_access_denied"
             )
-            t2 = t3 = time.perf_counter()
             digest = stub_digest
+            t1 = t2 = t3 = time.perf_counter()
         else:
-            digest = await distill_video(ingestion, settings=settings, run_id=run_id)
-            t2 = time.perf_counter()
+            t1 = time.perf_counter()
 
-            word_count = len(digest.transcript.split())
-            if word_count < settings.min_transcript_words:
+            # Fail-early: skip videos whose hashtags are on the skip list
+            video_tags = {tag.lstrip("#").lower() for tag in ingestion.tags}
+            matched = video_tags & settings.skip_hashtags
+            if matched:
+                matched_tag = next(iter(matched))
                 logger.warning(
-                    "pipeline.irrelevant run_id=%s video_id=%s reason=short_transcript words=%s threshold=%s",
+                    "pipeline.irrelevant run_id=%s video_id=%s reason=skip_hashtag tag=%s",
                     run_id,
-                    digest.video_id,
-                    word_count,
-                    settings.min_transcript_words,
+                    ingestion.video_id,
+                    matched_tag,
+                )
+                stub_digest = VideoDigest(
+                    video_id=ingestion.video_id,
+                    source_url=ingestion.source_url,
+                    transcript="",
+                    entities=[],
+                    likes=ingestion.likes,
+                    shares=ingestion.shares,
+                    saves=ingestion.saves,
+                    views=ingestion.views,
+                    title=ingestion.title,
+                    description=ingestion.description,
+                    uploader=ingestion.uploader,
+                    duration=ingestion.duration,
+                    comment_count=ingestion.comment_count,
+                    tags=ingestion.tags,
+                    thumbnail_url=ingestion.thumbnail_url,
+                    upload_date=ingestion.upload_date,
                 )
                 analysis = build_irrelevant_analysis(
-                    digest, settings, reason=f"short_transcript:{word_count}_words"
+                    stub_digest, settings, reason=f"skip_hashtag:#{matched_tag}"
                 )
+                t2 = t3 = time.perf_counter()
+                digest = stub_digest
             else:
-                analysis = await infer_book_analysis(digest=digest, settings=settings, run_id=run_id)
-                analysis = await enrich_books(analysis, settings=settings, run_id=run_id)
-            t3 = time.perf_counter()
+                digest = await distill_video(ingestion, settings=settings, run_id=run_id)
+                t2 = time.perf_counter()
+
+                word_count = len(digest.transcript.split())
+                if word_count < settings.min_transcript_words:
+                    logger.warning(
+                        "pipeline.irrelevant run_id=%s video_id=%s reason=short_transcript words=%s threshold=%s",
+                        run_id,
+                        digest.video_id,
+                        word_count,
+                        settings.min_transcript_words,
+                    )
+                    analysis = build_irrelevant_analysis(
+                        digest, settings, reason=f"short_transcript:{word_count}_words"
+                    )
+                else:
+                    analysis = await infer_book_analysis(digest=digest, settings=settings, run_id=run_id)
+                    analysis = await enrich_books(analysis, settings=settings, run_id=run_id)
+                t3 = time.perf_counter()
 
     logger.info(
         (
