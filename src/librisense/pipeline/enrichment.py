@@ -86,15 +86,18 @@ async def _google_query(
     if api_key:
         params["key"] = api_key
 
-    for attempt in range(4):
+    for attempt in range(5):
         response = await client.get(_GOOGLE_BOOKS_URL, params=params, timeout=10.0)
-        if response.status_code < 500:
-            response.raise_for_status()
+        if response.status_code == 200:
             return _parse_response(response.json())
-        wait = 2 ** attempt
-        logger.warning("google_books.retry status=%s attempt=%s wait=%ss query=%r",
-                       response.status_code, attempt + 1, wait, query[:80])
-        await asyncio.sleep(wait)
+        if response.status_code == 429 or response.status_code >= 500:
+            wait = 2 ** attempt  # 1, 2, 4, 8, 16s
+            logger.warning("google_books.retry status=%s attempt=%s wait=%ss query=%r",
+                           response.status_code, attempt + 1, wait, query[:80])
+            await asyncio.sleep(wait)
+            continue
+        # 4xx other than 429 → not retryable
+        response.raise_for_status()
 
     response.raise_for_status()  # re-raise after exhausting retries
     return None  # unreachable

@@ -117,10 +117,23 @@ with st.sidebar:
                                  key="sb_max_videos")
     hashtag = st.text_input("Hashtag", value="booktok", key="sb_hashtag")
     skip_existing = st.checkbox("Skip Existing In DB", value=True, key="sb_skip_existing")
-    strict_mode = st.checkbox("Strict Mode", value=True, key="sb_strict_mode")
+    strict_mode = st.checkbox("Strict Mode", value=False, key="sb_strict_mode")
     custom_search_url = st.text_input("Optional Search URL", value="", key="sb_search_url")
     run_e2e = st.button("Run E2E Script", use_container_width=True)
     sb_status = st.empty()  # live iteration / elapsed placeholder
+
+    st.divider()
+    st.markdown("### TikTok Session")
+    _default_udd = str(Path.home() / ".config" / "tiktok-playwright-session")
+    _udd = os.environ.get("TIKTOK_USER_DATA_DIR", _default_udd)
+    _session_exists = Path(_udd).is_dir() and any(Path(_udd).iterdir())
+    if _session_exists:
+        st.success("Logged in  (session saved)")
+    else:
+        st.warning("No saved session — TikTok will show a login wall.")
+    st.caption(f"Session dir: `{_udd}`")
+    run_tiktok_login = st.button("Login to TikTok", use_container_width=True)
+    sb_login_status = st.empty()
 
     st.divider()
     st.markdown("### Enrich Books")
@@ -418,6 +431,7 @@ with tab_process:
         env["SKIP_EXISTING_IN_DB"] = "true" if skip_existing else "false"
         if custom_search_url.strip():
             env["TIKTOK_SEARCH_URL"] = custom_search_url.strip()
+        env["TIKTOK_USER_DATA_DIR"] = _udd
 
         cmd = ["/bin/bash", str(script_path)]
         lines: list[str] = []
@@ -490,6 +504,44 @@ with tab_process:
                 pass
         _show_run_summary(_summary, elapsed, return_code)
         st.cache_data.clear()
+
+    if run_tiktok_login:
+        login_script = Path(__file__).resolve().parents[1] / "scripts" / "tiktok_login.py"
+        login_py = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "python"
+        login_status = st.status("Opening TikTok login window…", expanded=True)
+        login_status.write("A Chromium window will open on your desktop.")
+        login_status.write("Log in to TikTok, then **close the browser window** when done.")
+        sb_login_status.info("Waiting for you to log in and close the browser…")
+        login_lines: list[str] = []
+        login_log_view = st.empty()
+        cmd_login = [str(login_py), str(login_script), "--user-data-dir", _udd]
+        login_lines.append(f"[INFO] Launching: {' '.join(cmd_login)}")
+        login_log_view.markdown(_render_logs(login_lines), unsafe_allow_html=True)
+
+        proc_login = subprocess.Popen(
+            cmd_login,
+            cwd=str(Path(__file__).resolve().parents[1]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        login_status.update(label="Waiting for TikTok login…", state="running")
+
+        if proc_login.stdout is not None:
+            for raw_line in proc_login.stdout:
+                line = raw_line.rstrip("\n")
+                login_lines.append(line)
+                login_log_view.markdown(_render_logs(login_lines), unsafe_allow_html=True)
+
+        rc_login = proc_login.wait()
+        if rc_login == 0:
+            login_status.update(label="Login complete — session saved", state="complete")
+            sb_login_status.success("Session saved. TikTok scraping is ready.")
+        else:
+            login_status.update(label="Login failed or cancelled", state="error")
+            sb_login_status.error(f"Login process exited with code {rc_login}.")
+        st.rerun()
 
     if run_enrich:
         enrich_script = Path(__file__).resolve().parents[1] / "scripts" / "enrich_books.py"

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from uuid import uuid4
+
+import httpx
 
 from librisense.config import Settings
 from librisense.logging_utils import trace_span
@@ -12,6 +15,14 @@ from librisense.pipeline.inference import build_irrelevant_analysis, infer_book_
 from librisense.pipeline.ingestion import IngestionSkipError, ingest_video
 from librisense.schemas import BookAnalysis, VideoDigest
 from librisense.storage import persist_analysis
+
+_TRANSIENT_EXCEPTIONS = (
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    asyncio.TimeoutError,
+    TimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +105,17 @@ async def run_pipeline(source_url: str, settings: Settings) -> BookAnalysis:
                         digest, settings, reason=f"short_transcript:{word_count}_words"
                     )
                 else:
-                    analysis = await infer_book_analysis(digest=digest, settings=settings, run_id=run_id)
-                    analysis = await enrich_books(analysis, settings=settings, run_id=run_id)
+                    try:
+                        analysis = await infer_book_analysis(digest=digest, settings=settings, run_id=run_id)
+                        analysis = await enrich_books(analysis, settings=settings, run_id=run_id)
+                    except _TRANSIENT_EXCEPTIONS as exc:
+                        logger.error(
+                            "pipeline.transient_error run_id=%s video_id=%s error=%s — skipping (not persisted)",
+                            run_id, digest.video_id, exc,
+                        )
+                        return build_irrelevant_analysis(
+                            digest, settings, reason=f"transient_error:{type(exc).__name__}"
+                        )
                 t3 = time.perf_counter()
 
     logger.info(

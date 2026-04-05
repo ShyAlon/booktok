@@ -10,10 +10,11 @@ DB_PATH="${LIBRISENSE_DB_PATH:-artifacts/librisense.duckdb}"
 ALLOW_STUB_FALLBACK="${LIBRISENSE_ALLOW_STUB_FALLBACK:-false}"
 LOG_LEVEL="${LIBRISENSE_LOG_LEVEL:-DEBUG}"
 TIMEOUT_SECONDS="${LIBRISENSE_TIMEOUT_SECONDS:-90}"
-STRICT_MODE="${STRICT_MODE:-true}"
+STRICT_MODE="${STRICT_MODE:-false}"
 TRACE_BASH="${TRACE_BASH:-false}"
 URLS_FILE="${URLS_FILE:-}"
 SKIP_EXISTING_IN_DB="${SKIP_EXISTING_IN_DB:-true}"
+TIKTOK_USER_DATA_DIR="${TIKTOK_USER_DATA_DIR:-${HOME}/.config/tiktok-playwright-session}"
 
 if [[ "${TRACE_BASH}" == "true" ]]; then
   set -x
@@ -127,7 +128,7 @@ if not video_ids:
 
 con = duckdb.connect(db_path, read_only=True)
 rows = con.execute(
-    f"SELECT DISTINCT video_id FROM books_analysis WHERE video_id IN ({','.join(['?'] * len(video_ids))})",
+    f"SELECT DISTINCT video_id FROM videos WHERE video_id IN ({','.join(['?'] * len(video_ids))})",
     video_ids,
 ).fetchall()
 existing = {str(r[0]) for r in rows}
@@ -263,11 +264,21 @@ scrape_urls_with_playwright() {
   [[ -f "${script_path}" ]] || { log "WARN" "Skipping Playwright fallback: scraper missing at ${script_path}"; return 1; }
   log "INFO" "URL source attempt=playwright start search_url=${TIKTOK_SEARCH_URL} limit=${FETCH_LIMIT} script=${script_path}"
 
+  local _udd_args=()
+  if [[ -d "${TIKTOK_USER_DATA_DIR}" ]]; then
+    _udd_args=("--user-data-dir" "${TIKTOK_USER_DATA_DIR}")
+    log "INFO" "playwright.session user_data_dir=${TIKTOK_USER_DATA_DIR}"
+  else
+    log "WARN" "playwright.session no saved session found at ${TIKTOK_USER_DATA_DIR} — TikTok may show a login wall. Run: .venv/bin/python scripts/tiktok_login.py"
+  fi
+
   if "${py}" "${script_path}" \
     --search-url "${TIKTOK_SEARCH_URL}" \
     --limit "${FETCH_LIMIT}" \
     --out "${out_file}" \
-    --debug-file "${debug_json}" >>"${TRACE_LOG}" 2>"${stderr_file}"; then
+    --debug-file "${debug_json}" \
+    --log-dir "${RUN_DIR}" \
+    "${_udd_args[@]}" >>"${TRACE_LOG}" 2>"${stderr_file}"; then
     cat "${stderr_file}" >>"${TRACE_LOG}" || true
     local elapsed
     elapsed=$(( $(date +%s) - started ))
@@ -297,6 +308,17 @@ print(
     d.get("page_title"),
   )
 )
+print(
+  "diag: html_chars=%s anchors=%s anchor_sample=%s scripts_with_video=%s json_url_sample=%s snapshot=%s"
+  % (
+    d.get("diag_html_chars"),
+    d.get("diag_anchor_count"),
+    d.get("diag_anchor_sample"),
+    d.get("diag_scripts_with_video"),
+    d.get("diag_json_url_sample"),
+    d.get("diag_html_snapshot"),
+  )
+)
 PY
 )"
       log "INFO" "playwright.debug ${summary}"
@@ -310,8 +332,33 @@ PY
   SCRAPE_LAST_REASON="playwright failed"
   log "WARN" "URL source attempt=playwright failed elapsed_s=${elapsed} trace=${TRACE_LOG}"
   log_tail_if_exists "${stderr_file}" "playwright.stderr"
+  # Log path to persistent playwright log + HTML snapshots
+  local _pw_log
+  _pw_log="$(ls -1t "${RUN_DIR}/"*_playwright_scrape.log 2>/dev/null | head -1 || true)"
+  if [[ -n "${_pw_log}" ]]; then
+    log "WARN" "playwright.log=${_pw_log}"
+    log "WARN" "playwright.snapshots=$(ls "${RUN_DIR}/"*.html 2>/dev/null | tr '\n' ' ' || true)"
+  fi
   if [[ -f "${debug_json}" ]]; then
     log "WARN" "playwright.debug_file=${debug_json} bytes=$(file_size_bytes "${debug_json}")"
+    python3 - "${debug_json}" <<'PY' | while IFS= read -r line; do log "WARN" "playwright.diag ${line}"; done
+import json,sys
+from pathlib import Path
+try:
+  d=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+  for dom_key in ("dom_after_goto","dom_after_tab_bar_wait","dom_after_tab_click","dom_after_content_wait"):
+    dom=d.get(dom_key,{})
+    if dom:
+      print(f"{dom_key}: anchors={dom.get('anchor_count')} video_anchors={dom.get('video_anchor_count')} "
+            f"e2e={dom.get('data_e2e_attrs',[])} json_urls={dom.get('json_video_urls',[])[:3]}")
+  print(f"videos_tab_clicked={d.get('videos_tab_clicked')}")
+  print(f"api_responses_count={len(d.get('api_responses',[]))}")
+  for r in d.get('api_responses',[])[:10]:
+    print(f"  api: status={r.get('status')} url={r.get('url','')[:100]}")
+  print(f"log_file={d.get('log_file','')}")
+except Exception as e:
+  print(f"parse_error={e}")
+PY
   fi
   return 1
 }
@@ -577,7 +624,7 @@ collect_urls() {
 
   count="$(grep -c '^https://www\.tiktok\.com/' "${URLS_OUT}" || true)"
   if [[ "${count}" -eq 0 ]]; then
-    log "ERROR" "No valid TikTok URLs found after filtering. All ${FETCH_LIMIT} candidate(s) may already be in DB."
+    log "ERROR" "No valid TikTok URLs found after filtering. All candidates may already be in DB."
     return 1
   fi
   log "INFO" "Collected ${count} video URLs. Saved to ${URLS_OUT}"

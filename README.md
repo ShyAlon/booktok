@@ -70,7 +70,32 @@ Run a full BookTok scrape + pipeline pass on a few videos:
 scripts/test_booktok_e2e.sh
 ```
 
-Useful options:
+## File Structure
+The core logic follows this modular structure:
+
+`src/librisense/`:
+- `cli.py`: Command-line interface.
+- `config.py`: Settings and environment variables.
+- `schemas.py`: Pydantic data models (supports multiple books).
+- `storage.py`: DuckDB persistence layer.
+- `logging_utils.py`: Logging and tracing utilities.
+- `image_analysis.py`: Local image analysis (OCR, visual features).
+- `prompts/`: Versioned system prompts (e.g., `system_prompt_v2.txt`).
+- `pipeline/`: Contains orchestration logic:
+    - `orchestrator.py`: Main pipeline coordination.
+    - `stages.py`: Individual pipeline stages (metadata extraction).
+
+`ui/`:
+- `app.py`: Streamlit dashboard.
+
+`scripts/`:
+- `test_booktok_e2e.sh`: End-to-end test runner script.
+- `scrape_booktok_with_playwright.py`: Playwright based scraping script.
+
+`tests/`:
+- `test_pipeline.py`: Pipeline integration tests.
+- `test_schema.py`: Schema validation tests.
+- `test_storage.py`: Storage layer tests.
 ```bash
 MAX_VIDEOS=5 HASHTAG=booktok STRICT_MODE=true LIBRISENSE_ALLOW_STUB_FALLBACK=false scripts/test_booktok_e2e.sh
 URLS_FILE=./my_test_urls.txt MAX_VIDEOS=3 scripts/test_booktok_e2e.sh

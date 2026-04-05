@@ -25,7 +25,7 @@ class Settings:
     log_level: str = os.getenv("LIBRISENSE_LOG_LEVEL", "INFO")
     random_seed: int = int(os.getenv("LIBRISENSE_RANDOM_SEED", "42"))
     prompt_version: str = "v2"
-    artifacts_dir: str = os.getenv("LIBRISENSE_ARTIFACTS_DIR", "artifacts")
+    artifacts_dir: str = os.getenv("LIBRISENSE_ARTIFACTS_DIR", "artifacts/videos")
     whisper_model: str = os.getenv("LIBRISENSE_WHISPER_MODEL", "base")
     spacy_model: str = os.getenv("LIBRISENSE_SPACY_MODEL", "en_core_web_sm")
     db_path: str = os.getenv("LIBRISENSE_DB_PATH", "artifacts/librisense.duckdb")
